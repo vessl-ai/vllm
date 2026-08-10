@@ -790,16 +790,42 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
         if sparse_cfg is not None:
             tp_size = get_tensor_model_parallel_world_size()
             num_index_heads = max(1, sparse_cfg["sparse_num_index_heads"] // tp_size)
-            # Pad tokens to a multiple of 4 so the buffer head stride stays
-            # int4-aligned for build_k2q_csr's vectorised int4 loads.
             max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-            padded_num_tokens = (max_num_batched_tokens + 3) // 4 * 4
-            self.topk_indices_buffer = torch.empty(
-                padded_num_tokens,
-                num_index_heads,
-                sparse_cfg["sparse_topk_blocks"],
-                dtype=torch.int32,
+            # TOPK-BUFFER layout fix (crash-guard T3): the indexer impl selection (select_indexer_impl_cls)
+            # decides the top-k buffer layout. MSA (SM100) consumes a token-major
+            # buffer via .transpose(0,1); the common Triton indexer consumes a
+            # head-major buffer directly (no transpose). Allocating token-major
+            # unconditionally makes the common path index dim-1 (=num_index_heads,
+            # often 1 under TP) as if it were tokens -> store OOB (illegal access)
+            # for any prefill with total_q > num_index_heads. Branch on the same
+            # use_msa predicate so the buffer matches the impl.
+            from vllm.platforms import current_platform as _cp
+            _idx_kv_dtype = sparse_cfg.get("indexer_kv_dtype", "bf16")
+            _use_msa = (
+                _cp.is_cuda()
+                and _cp.is_device_capability_family(100)
+                and sparse_cfg["sparse_topk_blocks"] in (4, 8, 16, 32)
+                and _idx_kv_dtype in ("bf16", "fp8", "fp8_e4m3")
             )
+            if _use_msa:
+                # Pad tokens to a multiple of 4 so the buffer head stride stays
+                # int4-aligned for build_k2q_csr's vectorised int4 loads (MSA only).
+                padded_num_tokens = (max_num_batched_tokens + 3) // 4 * 4
+                self.topk_indices_buffer = torch.empty(
+                    padded_num_tokens,
+                    num_index_heads,
+                    sparse_cfg["sparse_topk_blocks"],
+                    dtype=torch.int32,
+                )
+            else:
+                # Common Triton path: head-major [H, tokens, topk]; kernels are
+                # stride-aware so no token padding is required.
+                self.topk_indices_buffer = torch.empty(
+                    num_index_heads,
+                    max_num_batched_tokens,
+                    sparse_cfg["sparse_topk_blocks"],
+                    dtype=torch.int32,
+                )
         else:
             self.topk_indices_buffer = None
 
