@@ -15,6 +15,49 @@ The MiniMax-M3-preview config selects a single set of branches:
 from collections.abc import Iterable
 
 import torch
+# ===== ATTN-FP8-OPTIONB DIAG =====
+# VLLM_M3_ATTN_FP8_DIAG=1 -> log per-layer q/index_q/index_k norms on the first
+# forward pass of each sparse layer. Detects whether an fp8-attention collapse
+# comes from poisoned index rows (index norms explode) or q/k/v fp8 path
+# accumulation (q norm drifts across layers) -- print (no logger dep), grep
+# "[ATTN-FP8-DIAG]".
+import os as _os_attnfp8
+
+_ATTN_FP8_DIAG = _os_attnfp8.environ.get("VLLM_M3_ATTN_FP8_DIAG", "0") == "1"
+_ATTN_FP8_DIAG_SEEN: set = set()
+
+
+def _attn_fp8_diag_log(layer_name, hidden_states, qkv_part, index_q_part, index_k_part):
+    # ★입력(hidden) norm 병기 — cudagraph capture dummy(입력 0→출력 0 정상)와
+    #   진짜 weight/scale=0 버그(입력 nonzero인데 출력 0)를 구분. capture size(512 등)
+    #   dummy가 SEEN을 채우는 것도 방지: 입력이 0이면 SEEN에 안 넣고 skip.
+    # ★CUDA graph capture 중엔 .item()(D→H sync)이 capture를 invalidate
+    #   (cudaErrorStreamCaptureInvalidated) — capture 스트림이면 즉시 skip.
+    if torch.cuda.is_current_stream_capturing():
+        return
+    if qkv_part.shape[0] >= 65536:
+        return
+    if layer_name in _ATTN_FP8_DIAG_SEEN:
+        return
+    try:
+        f = torch.float32
+        hn = hidden_states.detach().to(f).norm().item()
+        if hn == 0.0:
+            return  # capture/warmup dummy — 실제 forward 아님, SEEN에 안 넣음
+        _ATTN_FP8_DIAG_SEEN.add(layer_name)
+        qn = qkv_part.detach().to(f).norm().item()
+        iqn = index_q_part.detach().to(f).norm().item()
+        ikn = index_k_part.detach().to(f).norm().item()
+        qmax = qkv_part.detach().to(f).abs().max().item()
+        print(
+            f"[ATTN-FP8-DIAG-REAL] {layer_name} tokens={qkv_part.shape[0]} "
+            f"hidden_norm={hn:.4f} qkv_norm={qn:.4f} qkv_absmax={qmax:.4f} "
+            f"index_q_norm={iqn:.4f} index_k_norm={ikn:.4f}",
+            flush=True,
+        )
+    except Exception as _e:  # diag must never break the forward
+        print(f"[ATTN-FP8-DIAG-REAL] {layer_name} log-failed: {_e!r}", flush=True)
+# ===== end ATTN-FP8-OPTIONB DIAG =====
 from torch import nn
 from transformers import PretrainedConfig
 
@@ -35,9 +78,12 @@ from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
 from vllm.model_executor.layers.linear import (
+    # ATTN-FP8-OPTIONB: ColumnParallelLinear/ReplicatedLinear for the split index proj.
+    ColumnParallelLinear,
     MergedColumnParallelLinear,
     MinimaxM3QKVParallelLinearWithIndexer,
     QKVParallelLinear,
+    ReplicatedLinear,
     RowParallelLinear,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -437,18 +483,62 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         self.idx_head_dim = sparse_cfg["sparse_index_dim"]
         self.index_q_size = self.num_idx_heads * self.idx_head_dim
 
-        # Single fused projection: q, k, v, index_q, index_k in one GEMM.
-        self.qkv_proj = MinimaxM3QKVParallelLinearWithIndexer(
+        # ===== ATTN-FP8-OPTIONB =====
+        # Split the fused [q|k|v|index_q|index_k] GEMM into three projections so
+        # compressed-tensors can apply *different* schemes: q/k/v (fp8 W8A8Fp8,
+        # config group_1) vs index_q/index_k (bf16, matched by the ignore regex
+        # `re:.*\.index_.*`). Keeping them fused forces one scheme, which either
+        # casts the bf16 index rows to scale-free e4m3 (silent poison) or trips a
+        # fused-module scheme inconsistency. forward() reassembles the three GEMM
+        # outputs into one contiguous [q|k|v|index_q|index_k] buffer for the fused
+        # qknorm/rope/kv-insert CUDA kernel (which requires that physical layout).
+        #   ① q/k/v  -> QKVParallelLinear   (fp8 attention path)
+        #   ② index_q -> ColumnParallelLinear (bf16; shards like the KV heads)
+        #   ③ index_k -> ReplicatedLinear     (bf16; single head, all ranks)
+        self.qkv_proj = QKVParallelLinear(
             self.hidden_size,
             self.head_dim,
             self.total_num_heads,
             self.total_num_kv_heads,
-            self.total_idx_heads,
-            self.idx_head_dim,
             bias=False,
             quant_config=quant_config,
             prefix=f"{prefix}.qkv_proj",
         )
+        # index_q shares the KV-head sharding. ColumnParallelLinear shards the
+        # output contiguously (rank r -> head r), which matches the KV-head
+        # layout ONLY when there is no KV-head replication (tp_size <=
+        # total_num_kv_heads). M3-W4AFP8 is TP4-locked (total_num_kv_heads == 4);
+        # a replicated TP (tp_size > total_num_kv_heads) needs a re-bake anyway
+        # (256-divisibility ceiling) and a replicated index_q -- fail loud here.
+        if tp_size > self.total_num_kv_heads:
+            raise NotImplementedError(
+                f"{'ATTN-FP8-OPTIONB'}: index_q ColumnParallel sharding assumes no "
+                f"KV-head replication (tp_size={tp_size} <= total_num_kv_heads="
+                f"{self.total_num_kv_heads}). This TP needs a re-bake + replicated "
+                "index_q; not supported by Option B."
+            )
+        self.index_q_proj = ColumnParallelLinear(
+            self.hidden_size,
+            self.total_idx_heads * self.idx_head_dim,  # total (all index heads)
+            bias=False,
+            gather_output=False,  # keep this rank's index-q head shard
+            quant_config=quant_config,
+            prefix=f"{prefix}.index_q_proj",
+        )
+        self.index_k_proj = ReplicatedLinear(
+            self.hidden_size,
+            self.idx_head_dim,  # single shared index-k head, replicated to all ranks
+            bias=False,
+            quant_config=quant_config,
+            prefix=f"{prefix}.index_k_proj",
+        )
+        # Contiguous-buffer bookkeeping for the fused-kernel reassembly.
+        self.qkv_size = self.q_size + 2 * self.kv_size
+        self.index_k_size = self.idx_head_dim
+        self.qkv_index_size = (
+            self.qkv_size + self.index_q_size + self.index_k_size
+        )
+        # ===== end ATTN-FP8-OPTIONB =====
         # reduce_results=False: the attention all-reduce is fused with the
         # following post_attention_layernorm (GemmaRMSNorm) in the decoder layer
         # via fused_allreduce_gemma_rms_norm.
@@ -559,8 +649,28 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
-        # Single fused projection emitting [q | k | v | index_q | index_k].
-        qkv, _ = self.qkv_proj(hidden_states)
+        # ===== ATTN-FP8-OPTIONB =====
+        # Three separate projections (q/k/v fp8, index_q/index_k bf16) reassembled
+        # into one contiguous [q | k | v | index_q | index_k] buffer, which the
+        # fused qknorm/rope/kv-insert kernel below requires as a single in-place
+        # tensor. index_q is already this rank's KV-head shard (ColumnParallel);
+        # index_k is replicated to every rank (ReplicatedLinear). The copies are
+        # pure device->device (no host sync) -- the reassembled index rows carry
+        # true bf16 precision (never fp8-rounded), which is the whole point.
+        qkv_part, _ = self.qkv_proj(hidden_states)  # [N, qkv_size]  (fp8 GEMM, bf16 out)
+        index_q_part, _ = self.index_q_proj(hidden_states)  # [N, index_q_size]  bf16
+        index_k_part, _ = self.index_k_proj(hidden_states)  # [N, index_k_size]  bf16
+        qkv = hidden_states.new_empty(
+            (qkv_part.shape[0], self.qkv_index_size), dtype=qkv_part.dtype
+        )
+        qkv[:, : self.qkv_size].copy_(qkv_part)
+        qkv[:, self.qkv_size : self.qkv_size + self.index_q_size].copy_(index_q_part)
+        qkv[:, self.qkv_size + self.index_q_size :].copy_(index_k_part)
+        if _ATTN_FP8_DIAG:
+            _attn_fp8_diag_log(
+                self.layer_name, hidden_states, qkv_part, index_q_part, index_k_part
+            )
+        # ===== end ATTN-FP8-OPTIONB =====
 
         # Horizontally-fused per-head Gemma QK-norm + partial NeoX RoPE on the
         # main (q/k) and index (index_q/index_k) branches, all read straight out
@@ -950,8 +1060,12 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             (".qkv_proj", ".q_proj", "q"),
             (".qkv_proj", ".k_proj", "k"),
             (".qkv_proj", ".v_proj", "v"),
-            (".qkv_proj", ".index_q_proj", "index_q"),
-            (".qkv_proj", ".index_k_proj", "index_k"),
+            # ATTN-FP8-OPTIONB: index_q/index_k are no longer fused into qkv_proj.
+            # They load directly into their own bf16 modules (self_attn.index_q_proj
+            # ColumnParallelLinear + self_attn.index_k_proj ReplicatedLinear) via the
+            # default weight-loader path -- checkpoint name == param name, so no
+            # stacked-mapping rewrite is needed (and `.q_proj` won't match
+            # `index_q_proj`, guarded by the leading-dot comment above).
             (".gate_up_proj", ".gate_proj", 0),
             (".gate_up_proj", ".up_proj", 1),
         ]
@@ -1104,6 +1218,21 @@ class MiniMaxM3SparseForConditionalGeneration(
     # data``; ``run_dp_sharded_mrope_vision_model`` shards the work across
     # ranks (see ``_process_image_input`` / ``_process_video_input``).
     supports_encoder_tp_data = True
+
+    # ===== ATTN-FP8-OPTIONB =====
+    # vLLM reads packed_modules_mapping from the REGISTERED ARCHITECTURE class
+    # (model_loader/utils.py: getattr(model_class, "packed_modules_mapping")) --
+    # this class, not the inner MiniMaxM3Model. Option B swaps the custom
+    # MinimaxM3QKVParallelLinearWithIndexer (own 5-way shard) for stock
+    # QKVParallelLinear, so compressed-tensors must UNFUSE qkv_proj ->
+    # [q_proj, k_proj, v_proj] for group_1 (fp8 attention) to match. Unfusing is
+    # driven SOLELY by this mapping. Without it, qkv_proj gets NO scheme ->
+    # bf16 param loaded with fp8 e4m3 bytes (casting copy = garbage) -> collapse.
+    packed_modules_mapping = {
+        "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+        "gate_up_proj": ["gate_proj", "up_proj"],
+    }
+    # ===== end ATTN-FP8-OPTIONB =====
 
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
