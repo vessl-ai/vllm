@@ -1135,6 +1135,9 @@ def run_cutlass_moe_w4a8_fp8(
     topk_weights: torch.Tensor | None,
     group_size: int,
     permute_scratch: MoEPermuteScratch | None,
+    clamp_limit: float | None = None,  # C1 W4AFP8 uninterleave
+    activation_alpha: float = 1.0,
+    activation_beta: float = 0.0,
 ):
     a1q = hidden_states
     M = a1q.size(0)
@@ -1214,7 +1217,10 @@ def run_cutlass_moe_w4a8_fp8(
         s_strides1,
     )
 
-    apply_moe_activation(activation, act_out, mm1_out)
+    apply_moe_activation(
+        activation, act_out, mm1_out,
+        clamp_limit=clamp_limit, alpha=activation_alpha, beta=activation_beta,  # C1 W4AFP8 uninterleave
+    )
 
     a2q, a2q_scale = ops.scaled_fp8_quant(
         act_out, a2_scale, use_per_token_if_dynamic=per_act_token, output=quant_out
@@ -1330,6 +1336,7 @@ class CutlassExpertsW4A8Fp8(mk.FusedMoEExpertsModular):
             MoEActivation.SILU,
             MoEActivation.GELU,
             MoEActivation.SWIGLUOAI,
+            MoEActivation.SWIGLUOAI_UNINTERLEAVE,  # C1 W4AFP8 uninterleave
         )
 
     @staticmethod
@@ -1434,4 +1441,11 @@ class CutlassExpertsW4A8Fp8(mk.FusedMoEExpertsModular):
             topk_weights,
             self.group_size,
             self._get_permute_scratch(),
+            clamp_limit=self.moe_config.swiglu_limit,  # C1 W4AFP8 uninterleave
+            activation_alpha=self.moe_config.swiglu_alpha
+            if self.moe_config.swiglu_alpha is not None
+            else 1.0,
+            activation_beta=self.moe_config.swiglu_beta
+            if self.moe_config.swiglu_beta is not None
+            else 1.0,
         )
