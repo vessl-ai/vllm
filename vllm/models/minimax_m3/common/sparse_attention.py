@@ -333,6 +333,181 @@ class MiniMaxM3SparseImpl(AttentionImplBase[MiniMaxM3SparseMetadata]):
         raise NotImplementedError
 
 
+class MiniMaxM3SparseCuTeImpl(MiniMaxM3SparseImpl):
+    """C6 CuTe M64 sparse prefill (VLLM_M3_CUTE_SPARSE).
+
+    Prefill = hand-written SM90 CuTe M=64 kernel (TMA + warp-spec + fp8 wgmma).
+    Decode  = stock Triton split-K (unchanged; q_len==1 has no q-block notion).
+
+    Requires the q-block top-k contract (VLLM_M3_QBLOCK_TOPK=1): the kernel reads
+    ONE top-k row per q-block, which is what lets it pack BLOCK_SIZE_Q queries x
+    gqa heads into a single M=64 wgmma tile. Also requires an fp8_e4m3 KV cache
+    (the kernel's QK/PV wgmma are fp8; it TORCH_CHECKs this).
+
+    Any build/launch failure self-disables ONCE (loud) and falls back to the
+    stock Triton attend -- a broken toolchain degrades, it does not crash serving.
+    """
+
+    _disabled = False
+    _nq_logged = False   # ★nq bound 게이트 로그 1회용(2026-07-17 grid over-launch 수리)
+
+    # ★2026-07-17 포팅 갭 수리 — forward-scoped cu_seqblocks 캐시.
+    #   SGLang 원본 래퍼(cute_sparse_m64.py `_cublocks_cached`)는 이 값을 캐시한다:
+    #   cu_seqblocks는 (cu_seqlens_q, block_q)의 순수 함수라 한 forward의 sparse layer
+    #   57개 전부에서 동일 → 원본 주석 "clean hit 56/57 layers". 포팅본은 이 캐시를
+    #   빠뜨려 레이어마다 재계산했다(D->H sync는 없으나 layer당 tiny-launch 4종 x 57).
+    #   키잉은 원본과 동일한 규율: .item() 금지(D->H sync = S3가 없앤 바로 그것)라
+    #   data_ptr()로 키를 잡고, **소스 텐서 참조를 함께 보관**해 storage가 해제된 뒤
+    #   무관한 텐서가 같은 주소를 재사용하는 고전적 data_ptr-캐시 위험을 막는다.
+    _cub_cache = {"key": None, "val": None, "ref": None}
+
+    @classmethod
+    def _cu_seqblocks_cached(cls, cu_seqlens_q, bq, build):
+        c = cls._cub_cache
+        key = (cu_seqlens_q.data_ptr(), cu_seqlens_q.numel(), bq)
+        if c["key"] != key:
+            c["val"] = build(cu_seqlens_q, bq)
+            c["key"] = key
+            c["ref"] = cu_seqlens_q      # storage 고정(data_ptr 재사용 방지)
+        return c["val"]
+
+    def forward(
+        self,
+        layer: AttentionLayer,
+        query: torch.Tensor,
+        kv_cache: torch.Tensor,
+        output: torch.Tensor,
+    ) -> torch.Tensor:
+        attn_metadata = get_forward_context().attn_metadata
+        if not isinstance(attn_metadata, dict):
+            return output  # profiling run; caches unbound
+        main_md = attn_metadata[layer.layer_name]  # type: ignore[attr-defined]
+        assert isinstance(main_md, MiniMaxM3SparseMetadata)
+
+        nd = main_md.num_decode_tokens
+        num_tokens = main_md.num_actual_tokens
+        topk = layer.topk_indices_buffer  # type: ignore[attr-defined]
+        assert topk is not None
+        hd = self.head_size
+        q = query[:num_tokens].view(-1, self.num_heads, hd)
+        out = output[:num_tokens].view(-1, self.num_heads, hd)
+        kv_cache = (
+            kv_cache.view(self.kv_cache_fp8_dtype) if self.use_fp8_kv else kv_cache
+        )
+
+        # Decode [:nd]: stock Triton split-K (CuTe is prefill-only).
+        if main_md.num_decodes > 0:
+            d = main_md.decode
+            assert d is not None
+            minimax_m3_sparse_attn_decode(
+                q[:nd],
+                kv_cache,
+                topk[:, :nd, :],
+                d.block_table,
+                d.seq_lens,
+                self.num_kv_heads,
+                self.scale,
+                out[:nd],
+                d.decode_query_len,
+            )
+
+        # Prefill [nd:]: CuTe M64.
+        if main_md.num_prefills > 0:
+            p = main_md.prefill
+            assert p is not None
+            gqa = self.num_heads // self.num_kv_heads
+            if not type(self)._disabled:
+                try:
+                    from vllm.models.minimax_m3.common.ops.cute_sparse_m64 import (
+                        cute_sparse_prefill,
+                    )
+                    from vllm.models.minimax_m3.common.ops.sparse_attn import (
+                        _c6_cu_seqblocks,
+                        _C6_QBLOCK_SIZE_Q,
+                    )
+
+                    cu_seqblocks_q = type(self)._cu_seqblocks_cached(
+                        p.cu_seqlens_q, _C6_QBLOCK_SIZE_Q, _c6_cu_seqblocks
+                    )
+                    # topk rows are q-block-major; the kernel derives its own
+                    # total_qblk from topk_idx.shape[1] (no host sync) --
+                    #   .cu:1005 "total_qblk is topk_idx.size(1) (== cu_seqblocks[-1] BY CONTRACT)"
+                    #   .cu:1007 total_qblk = topk_idx.size(1) ; :1101 dim3 grid(total_qblk, KVH, splits)
+                    #
+                    # ★★2026-07-17 FIX -- the contract was BROKEN and it cost ~66x in serving.
+                    #   vLLM's topk_indices_buffer is a PERMANENT max-size buffer
+                    #   ([H, max_num_batched_tokens=65536, topk], nvidia/model.py), NOT a per-forward
+                    #   exact-size tensor like SGLang's. So `topk.shape[1]` == 65536, and slicing
+                    #   `topk[:, nd:65536, :]` handed the kernel total_qblk ~= 65,300 when only
+                    #   ~1.5-4.9k q-blocks are real => grid.x over-launched 13-43x.
+                    #   The surplus CTAs do NOT die: msa_find_batch clamps to the last batch and
+                    #   msa_count_real_topk counts stale/0 rows as valid, so each runs a FULL
+                    #   gather + wgmma and only the epilogue store guard (q0+qo >= q_len) discards
+                    #   the result => output stays CORRECT, no crash, silently ~66x slower.
+                    #   Measured fallout (rps6, hit-aligned): TTFT 0.62s -> 40.83s, gen 0.26M ->
+                    #   0.06M/min, KV 94.7%, preempt 38/min (queue -> KV saturation -> preemption
+                    #   -> prefill recompute). The stock-triton arm of THIS SAME function slices
+                    #   `topk[:, nd:num_tokens, :]` (bounded) -- that asymmetry was the tell.
+                    #   ★SGLang's wrapper had a _ROWCHECK guard for exactly this; the port dropped it,
+                    #   and SGLang's invariant (exact-size topk per forward) does not hold in vLLM.
+                    #
+                    # Tight host-side upper bound, no D->H sync (keeps the S3 pure-launch property):
+                    #   sum_i ceil(q_len_i / bq) <= floor(n_pre/bq) + num_prefills
+                    # This is definitionally the same formula the indexer uses to size the rows it
+                    # writes (patch_qblock_topk.py: total_qblk_ub = (total_q+bq-1)//bq + batch), so
+                    # we read exactly as many rows as the indexer wrote. The <= num_prefills (<=64)
+                    # surplus rows are discarded harmlessly by the existing epilogue store guard.
+                    bq = _C6_QBLOCK_SIZE_Q
+                    n_pre = num_tokens - nd
+                    nq = nd + (n_pre + bq - 1) // bq + main_md.num_prefills
+                    nq = min(nq, topk.shape[1])
+                    if not type(self)._nq_logged:
+                        type(self)._nq_logged = True
+                        logger.info(
+                            "[C6-CUTE] nq bound: q-blocks=%d (prefill tokens=%d, reqs=%d, bq=%d); "
+                            "buffer rows=%d. ★GATE: q-blocks must be ~1e3, NOT ~6e4 -- if it is "
+                            "~6e4 the nq fix is NOT applied and the kernel over-launches 13-43x.",
+                            nq - nd, n_pre, main_md.num_prefills, bq, topk.shape[1],
+                        )
+                    o = cute_sparse_prefill(
+                        q[nd:],
+                        kv_cache,
+                        topk[:, nd:nq, :],
+                        p.block_table,
+                        p.cu_seqlens_q,
+                        cu_seqblocks_q,
+                        p.seq_lens,
+                        p.context_lens,
+                        self.scale,
+                        gqa,
+                    )
+                    out[nd:].copy_(o)
+                    return output
+                except Exception as e:  # noqa: BLE001
+                    type(self)._disabled = True
+                    logger.error(
+                        "[C6-CUTE] DISABLED -- CuTe M64 prefill failed (%s: %s); "
+                        "falling back to the stock Triton attend for the rest of "
+                        "this process. Serving continues, the kernel lever is OFF.",
+                        type(e).__name__, e, exc_info=True,
+                    )
+            # fallback (or already disabled): stock Triton attend
+            minimax_m3_sparse_attn(
+                q[nd:],
+                kv_cache,
+                topk[:, nd:num_tokens, :],
+                p.block_table,
+                p.cu_seqlens_q,
+                p.seq_lens,
+                p.context_lens,
+                p.max_query_len,
+                self.num_kv_heads,
+                self.scale,
+                out[nd:],
+            )
+        return output
+
+
 class MiniMaxM3SparseTritonImpl(MiniMaxM3SparseImpl):
     """Triton block-sparse attend (``minimax_m3_sparse_attn``) + Triton decode."""
 
@@ -409,6 +584,30 @@ def select_main_impl_cls(
     back to Triton. The MSA module is imported lazily so AMD/non-SM100 never
     import fmha_sm100.
     """
+    # C6 CuTe M64 sparse prefill (VLLM_M3_CUTE_SPARSE): SM90 + fp8 KV + q-block contract + env -> CuTe M64 prefill.
+    # All four are required: the kernel is fp8-wgmma (needs an fp8 KV cache) and
+    # M=64-packed (needs one top-k row per q-block, i.e. the v10 wire ON).
+    # Checked BEFORE the SM100/MSA branch; on SM90 use_msa is False anyway, so the
+    # stock behaviour for every other platform is untouched.
+    import os as _c6_os
+
+    if (
+        _c6_os.environ.get("VLLM_M3_CUTE_SPARSE", "0") == "1"
+        and _c6_os.environ.get("VLLM_M3_QBLOCK_TOPK", "0") == "1"
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability(90)
+        and topk_blocks in (4, 8, 16, 32)
+        and is_quantized_kv_cache(kv_cache_dtype)
+        and kv_cache_dtype != "fp8_e5m2"
+    ):
+        logger.info_once(
+            "MiniMax M3 sparse attention selected CuTe M64 prefill + Triton decode "
+            "(kv_cache_dtype=%s, topk_blocks=%s) [C6 CuTe M64 sparse prefill (VLLM_M3_CUTE_SPARSE)]",
+            kv_cache_dtype,
+            topk_blocks,
+        )
+        return MiniMaxM3SparseCuTeImpl
+
     use_msa = (
         current_platform.is_cuda()
         and current_platform.is_device_capability_family(100)
