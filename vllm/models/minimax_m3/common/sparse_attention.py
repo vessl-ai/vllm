@@ -333,6 +333,161 @@ class MiniMaxM3SparseImpl(AttentionImplBase[MiniMaxM3SparseMetadata]):
         raise NotImplementedError
 
 
+class MiniMaxM3SparseCuTeM128Impl(MiniMaxM3SparseImpl):
+    """C6 CuTe M128 sparse prefill (VLLM_M3_CUTE_SPARSE_M128).
+
+    Prefill = hand-written SM90 CuTe M=128 kernel (TMA + 3-WG warp-spec + fp8 wgmma;
+    2 consumer WGs split M=128 into [0,64)/[64,128), 1 producer WG). TP4 per-rank
+    M=128 (block_q=8 x gqa16). Decode = stock Triton split-K (unchanged).
+
+    Requires the q-block top-k contract (VLLM_M3_QBLOCK_TOPK=1): the kernel reads
+    ONE top-k row per q-block, which packs BLOCK_SIZE_Q=8 queries x gqa16 heads
+    into a single M=128 wgmma tile. Also requires fp8_e4m3 KV cache (the kernel's
+    QK/PV wgmma are fp8; it TORCH_CHECKs this).
+
+    Coexists with the M64 CuTe impl: the select_main_impl_cls gate dispatches on
+    block_size_q*gqa (==128 here vs ==64 for M64), so at most one fires per pod
+    (VLLM_M3_QBLOCK_SIZE_Q is a single value: 8 for M128, 4 for M64).
+
+    Any build/launch failure self-disables ONCE (loud) and falls back to the
+    stock Triton attend -- a broken toolchain degrades, it does not crash serving.
+    """
+
+    _disabled = False
+    _nq_logged = False   # ★nq bound 게이트 로그 1회용(M64 사본과 동일 — 수리 적용의 유일한 실측 증거)
+
+    # ★2026-07-17: M64 사본(patch_cute_main.py)과 동일한 forward-scoped cu_seqblocks 캐시.
+    #   두 사본이 갈라지면 M64↔M128 A/B가 커널이 아닌 래퍼 차이를 재는 무효 측정이 된다.
+    #   (SGLang 원본 `_cublocks_cached` — 한 forward의 sparse layer 57개에서 값 동일.)
+    _cub_cache = {"key": None, "val": None, "ref": None}
+
+    @classmethod
+    def _cu_seqblocks_cached(cls, cu_seqlens_q, bq, build):
+        c = cls._cub_cache
+        key = (cu_seqlens_q.data_ptr(), cu_seqlens_q.numel(), bq)
+        if c["key"] != key:
+            c["val"] = build(cu_seqlens_q, bq)
+            c["key"] = key
+            c["ref"] = cu_seqlens_q      # storage 고정(data_ptr 재사용 방지)
+        return c["val"]
+
+    def forward(
+        self,
+        layer: AttentionLayer,
+        query: torch.Tensor,
+        kv_cache: torch.Tensor,
+        output: torch.Tensor,
+    ) -> torch.Tensor:
+        attn_metadata = get_forward_context().attn_metadata
+        if not isinstance(attn_metadata, dict):
+            return output  # profiling run; caches unbound
+        main_md = attn_metadata[layer.layer_name]  # type: ignore[attr-defined]
+        assert isinstance(main_md, MiniMaxM3SparseMetadata)
+
+        nd = main_md.num_decode_tokens
+        num_tokens = main_md.num_actual_tokens
+        topk = layer.topk_indices_buffer  # type: ignore[attr-defined]
+        assert topk is not None
+        hd = self.head_size
+        q = query[:num_tokens].view(-1, self.num_heads, hd)
+        out = output[:num_tokens].view(-1, self.num_heads, hd)
+        kv_cache = (
+            kv_cache.view(self.kv_cache_fp8_dtype) if self.use_fp8_kv else kv_cache
+        )
+
+        # Decode [:nd]: stock Triton split-K (CuTe M128 is prefill-only).
+        if main_md.num_decodes > 0:
+            d = main_md.decode
+            assert d is not None
+            minimax_m3_sparse_attn_decode(
+                q[:nd],
+                kv_cache,
+                topk[:, :nd, :],
+                d.block_table,
+                d.seq_lens,
+                self.num_kv_heads,
+                self.scale,
+                out[:nd],
+                d.decode_query_len,
+            )
+
+        # Prefill [nd:]: CuTe M128.
+        if main_md.num_prefills > 0:
+            p = main_md.prefill
+            assert p is not None
+            gqa = self.num_heads // self.num_kv_heads
+            if not type(self)._disabled:
+                try:
+                    from vllm.models.minimax_m3.common.ops.cute_sparse_m128 import (
+                        cute_sparse_prefill as _cute_m128_prefill,
+                    )
+                    from vllm.models.minimax_m3.common.ops.sparse_attn import (
+                        _c6_cu_seqblocks,
+                        _C6_QBLOCK_SIZE_Q,
+                    )
+
+                    cu_seqblocks_q = type(self)._cu_seqblocks_cached(
+                        p.cu_seqlens_q, _C6_QBLOCK_SIZE_Q, _c6_cu_seqblocks
+                    )
+                    # topk rows are q-block-major; the kernel derives its own
+                    # total_qblk from topk_idx.shape[1] (no host sync).
+                    # ★2026-07-17: same grid over-launch bug as patch_cute_main.py -- vLLM's
+                    #   topk_indices_buffer is a PERMANENT max-size buffer (shape[1]=65536), so
+                    #   `topk.shape[1]` made grid.x ~13-43x too large (surplus CTAs run a full
+                    #   gather+wgmma and are only discarded at the epilogue store guard => correct
+                    #   output, silently ~66x slower). Fixed with the same sync-free tight bound.
+                    #   M128 is OFF by default but this keeps the asset from being a landmine.
+                    #   Rationale/measurements: see patch_cute_main.py (the M64 twin).
+                    bq = _C6_QBLOCK_SIZE_Q
+                    n_pre = num_tokens - nd
+                    nq = min(nd + (n_pre + bq - 1) // bq + main_md.num_prefills, topk.shape[1])
+                    if not type(self)._nq_logged:
+                        type(self)._nq_logged = True
+                        logger.info(
+                            "[C6-CUTE-M128] nq bound: q-blocks=%d (prefill tokens=%d, reqs=%d, "
+                            "bq=%d); buffer rows=%d. ★GATE: q-blocks must be ~1e3, NOT ~6e4 -- "
+                            "if it is ~6e4 the nq fix is NOT applied and the kernel over-launches.",
+                            nq - nd, n_pre, main_md.num_prefills, bq, topk.shape[1],
+                        )
+                    o = _cute_m128_prefill(
+                        q[nd:],
+                        kv_cache,
+                        topk[:, nd:nq, :],
+                        p.block_table,
+                        p.cu_seqlens_q,
+                        cu_seqblocks_q,
+                        p.seq_lens,
+                        p.context_lens,
+                        self.scale,
+                        gqa,
+                    )
+                    out[nd:].copy_(o)
+                    return output
+                except Exception as e:  # noqa: BLE001
+                    type(self)._disabled = True
+                    logger.error(
+                        "[C6-CUTE-M128] DISABLED -- CuTe M128 prefill failed (%s: %s); "
+                        "falling back to the stock Triton attend for the rest of "
+                        "this process. Serving continues, the M128 kernel lever is OFF.",
+                        type(e).__name__, e, exc_info=True,
+                    )
+            # fallback (or already disabled): stock Triton attend
+            minimax_m3_sparse_attn(
+                q[nd:],
+                kv_cache,
+                topk[:, nd:num_tokens, :],
+                p.block_table,
+                p.cu_seqlens_q,
+                p.seq_lens,
+                p.context_lens,
+                p.max_query_len,
+                self.num_kv_heads,
+                self.scale,
+                out[nd:],
+            )
+        return output
+
+
 class MiniMaxM3SparseCuTeImpl(MiniMaxM3SparseImpl):
     """C6 CuTe M64 sparse prefill (VLLM_M3_CUTE_SPARSE).
 
@@ -584,6 +739,48 @@ def select_main_impl_cls(
     back to Triton. The MSA module is imported lazily so AMD/non-SM100 never
     import fmha_sm100.
     """
+    # C6 CuTe M128 sparse prefill (VLLM_M3_CUTE_SPARSE_M128): SM90 + fp8 KV + q-block contract(block_q=8) + env -> CuTe M128 prefill.
+    # ★M64 게이트보다 먼저 검사 — block_size_q*gqa==128 (M128) vs ==64 (M64) 로 상호배타.
+    # VLLM_M3_QBLOCK_SIZE_Q=8 이면 gqa16(TP4)에서 8*16=128 -> 본 게이트, =4 이면 4*16=64 -> M64 게이트.
+    # 둘이 동시 참 불가(단일 env 값). 한 pod엔 둘 다 설치, env 로 하나만 발동.
+    import os as _c6m128_os
+
+    # ★F2(2026-07-18): M64/M128 상호배타 + M128 size 계약을 코드로 강제(문서만 주장하던 것 → loud fail).
+    #   문서/yaml은 "block_size_q 단일 env라 동시 참 불가"라 주장하나 코드 게이트엔 강제가 없었다.
+    #   config 실수(두 arm 동시 ON·M128인데 QBLOCK_SIZE_Q!=8)는 조용히 잘못된 M-pack을 고르거나
+    #   fallback crash로 이어지므로, 여기서 명시적으로 fail-fast 시킨다(gqa16=TP4 전제).
+    _c6_m128_on = _c6m128_os.environ.get("VLLM_M3_CUTE_SPARSE_M128", "0") == "1"
+    _c6_m64_on = _c6m128_os.environ.get("VLLM_M3_CUTE_SPARSE", "0") == "1"
+    if _c6_m128_on and _c6_m64_on:
+        raise ValueError(
+            "[C6-CUTE] VLLM_M3_CUTE_SPARSE(M64) and VLLM_M3_CUTE_SPARSE_M128 are BOTH set -- "
+            "the two CuTe arms are mutually exclusive (one pod runs one arm). Unset one."
+        )
+    if _c6_m128_on and _c6m128_os.environ.get("VLLM_M3_QBLOCK_SIZE_Q") != "8":
+        raise ValueError(
+            "[C6-CUTE-M128] VLLM_M3_CUTE_SPARSE_M128=1 requires VLLM_M3_QBLOCK_SIZE_Q=8 "
+            "(block_q=8 x gqa16[TP4] = M=128); got VLLM_M3_QBLOCK_SIZE_Q="
+            + repr(_c6m128_os.environ.get("VLLM_M3_QBLOCK_SIZE_Q"))
+            + " -- misconfigured M128 arm, fix the env."
+        )
+
+    if (
+        _c6m128_os.environ.get("VLLM_M3_CUTE_SPARSE_M128", "0") == "1"
+        and _c6m128_os.environ.get("VLLM_M3_QBLOCK_TOPK", "0") == "1"
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability(90)
+        and topk_blocks in (4, 8, 16, 32)
+        and is_quantized_kv_cache(kv_cache_dtype)
+        and kv_cache_dtype != "fp8_e5m2"
+    ):
+        logger.info_once(
+            "MiniMax M3 sparse attention selected CuTe M128 prefill + Triton decode "
+            "(kv_cache_dtype=%s, topk_blocks=%s) [C6 CuTe M128 sparse prefill (VLLM_M3_CUTE_SPARSE_M128)]",
+            kv_cache_dtype,
+            topk_blocks,
+        )
+        return MiniMaxM3SparseCuTeM128Impl
+
     # C6 CuTe M64 sparse prefill (VLLM_M3_CUTE_SPARSE): SM90 + fp8 KV + q-block contract + env -> CuTe M64 prefill.
     # All four are required: the kernel is fp8-wgmma (needs an fp8 KV cache) and
     # M=64-packed (needs one top-k row per q-block, i.e. the v10 wire ON).

@@ -469,9 +469,11 @@ def minimax_m3_sparse_attn(
         # TP8: 8*8=64. TP4: 4*16=64. Anything else -> fall back to stock (the
         # top-k rows would still be q-block-major, so we must NOT silently run
         # the stock block_size_q=1 kernel against a q-block top-k buffer).
-        assert block_q * gqa_group_size == 64, (
-            f"q-block M-pack requires block_q*gqa == 64 (got {block_q}*"
-            f"{gqa_group_size}); set VLLM_M3_QBLOCK_SIZE_Q to 64//gqa"
+        assert block_q * gqa_group_size in (64, 128), (  # C6 CuTe M128 sparse prefill (VLLM_M3_CUTE_SPARSE_M128): was == 64
+            # M64(patch_cute_main) = 64, M128(patch_cute_m128) = 128. 완화하지 않으면
+            # M128(block_q=8) fallback 경로가 여기서 AssertionError crash.
+            f"q-block M-pack requires block_q*gqa in (64,128) (got {block_q}*"
+            f"{gqa_group_size}); set VLLM_M3_QBLOCK_SIZE_Q to 64//gqa or 128//gqa"
         )
         cu_seqblocks_q = _c6_cu_seqblocks(cu_seqlens_q, block_q)
         max_qblk = (max_query_len + block_q - 1) // block_q
