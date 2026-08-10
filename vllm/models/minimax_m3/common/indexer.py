@@ -36,7 +36,11 @@ if current_platform.is_rocm():
         minimax_m3_index_topk,
     )
 else:
-    from vllm.models.minimax_m3.common.ops.index_topk import (
+    from vllm.models.minimax_m3.common.ops.index_topk import (  # C6 QBLOCK-TOPK contract (VLLM_M3_QBLOCK_TOPK)
+        QBLOCK_SIZE_Q,
+        c6_cu_seqblocks,
+        c6_qblock_enabled,
+        c6_qblock_index_score,
         minimax_m3_index_decode,
         minimax_m3_index_score,
         minimax_m3_index_topk,
@@ -446,27 +450,58 @@ class MiniMaxM3IndexerTritonImpl(MiniMaxM3IndexerImpl):
         if index_md.num_prefills > 0:
             p = index_md.prefill
             assert p is not None
-            score = minimax_m3_index_score(
-                iq[nd:],
-                kv,
-                p.block_table,
-                p.cu_seqlens_q,
-                p.seq_lens,
-                p.context_lens,
-                p.max_query_len,
-                p.max_seq_len,
-                self.num_kv_heads,
-            )
-            prefill_topk = minimax_m3_index_topk(
-                score,
-                p.cu_seqlens_q,
-                p.context_lens,
-                p.max_query_len,
-                self.topk_blocks,
-                self.init_blocks,
-                self.local_blocks,
-                out=buf[:, nd:, :] if buf is not None else None,
-            )
+            # C6 QBLOCK-TOPK contract (VLLM_M3_QBLOCK_TOPK): under the q-block contract the score has one
+            # row per q-block, so the top-k is indexed by cu_seqblocks_q -- which
+            # is handed to it in the cu_seqlens_q slot. The prefill slice
+            # buf[:, nd:, :] is unchanged: q-block rows <= token rows, so
+            # [nd, nd+total_qblk) fits inside the old [nd, nd+total_q).
+            if c6_qblock_enabled():
+                cu_seqblocks_q = c6_cu_seqblocks(p.cu_seqlens_q, QBLOCK_SIZE_Q)
+                score = c6_qblock_index_score(
+                    iq[nd:],
+                    kv,
+                    p.block_table,
+                    p.cu_seqlens_q,
+                    cu_seqblocks_q,
+                    p.seq_lens,
+                    p.context_lens,
+                    p.max_query_len,
+                    p.max_seq_len,
+                    self.num_kv_heads,
+                )
+                prefill_topk = minimax_m3_index_topk(
+                    score,
+                    cu_seqblocks_q,
+                    p.context_lens,
+                    (p.max_query_len + QBLOCK_SIZE_Q - 1) // QBLOCK_SIZE_Q,
+                    self.topk_blocks,
+                    self.init_blocks,
+                    self.local_blocks,
+                    out=buf[:, nd:, :] if buf is not None else None,
+                    c6_tok_step=QBLOCK_SIZE_Q,
+                )
+            else:
+                score = minimax_m3_index_score(
+                    iq[nd:],
+                    kv,
+                    p.block_table,
+                    p.cu_seqlens_q,
+                    p.seq_lens,
+                    p.context_lens,
+                    p.max_query_len,
+                    p.max_seq_len,
+                    self.num_kv_heads,
+                )
+                prefill_topk = minimax_m3_index_topk(
+                    score,
+                    p.cu_seqlens_q,
+                    p.context_lens,
+                    p.max_query_len,
+                    self.topk_blocks,
+                    self.init_blocks,
+                    self.local_blocks,
+                    out=buf[:, nd:, :] if buf is not None else None,
+                )
         return decode_topk, prefill_topk
 
 
@@ -508,11 +543,26 @@ def select_indexer_impl_cls(
             indexer_kv_dtype,
         )
         return MiniMaxM3IndexerMSAImpl
-    if indexer_kv_dtype != "bf16":
+    # ===== IDX-FP8 STORAGE (idx-fp8) =====
+    # fp8 e4m3 index-K storage on the Triton path. Everything below the old
+    # gate already supports it: the side cache maps fp8 -> float8_e4m3fn, the
+    # KV-cache spec sizes pages off the cache dtype (pool x1.33), the fused
+    # insert op stores scale-free saturating e4m3 (same path B300 MSA prod
+    # uses), and the decode score kernel is documented fp8-capable. The score
+    # kernels dequantize K to the query dtype at load (see index_topk.py), and
+    # model.py keeps index-Q bf16 in-place in qkv -- score compute stays bf16.
+    if indexer_kv_dtype not in ("bf16", "fp8", "fp8_e4m3"):
         raise NotImplementedError(
             f"indexer_kv_dtype={indexer_kv_dtype!r} is not supported by the "
             "Triton indexer impl."
         )
+    if indexer_kv_dtype != "bf16":
+        logger.info_once(
+            "IDX-FP8: Triton indexer with fp8 (e4m3) index-K storage -- "
+            "index-Q kept bf16 in-place in qkv, K dequantized to bf16 at load "
+            "inside the score kernels (score compute stays bf16)."
+        )
+    # ===== end IDX-FP8 STORAGE (idx-fp8) =====
     logger.info_once(
         "MiniMax M3 indexer: selected Triton (no fmha_sm100) "
         "[topk_blocks=%d, indexer_kv_dtype=%s, sm100=%s]",

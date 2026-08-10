@@ -1575,7 +1575,91 @@ class Scheduler(SchedulerInterface):
                 # In this case, we use is_finished() to check.
                 continue
 
-            req_index = model_runner_output.req_id_to_index[req_id]
+            req_index = model_runner_output.req_id_to_index.get(req_id)
+            if req_index is None:
+                # ===== SCHED-REQINDEX guard (sched-fix) =====
+                # The scheduler scheduled this request, but the model runner did
+                # not include it in the executed batch. With async scheduling
+                # (default-on in v0.25.0) the scheduler_output of step N is paired
+                # with an output produced across steps, so an abort / preemption /
+                # streaming re-add in between can drop the request from the runner
+                # batch while it is still live and unfinished here. The guard above
+                # only covers `is None` / `is_finished()`; a PREEMPTED request is
+                # neither, so it used to fall through to a bare `[req_id]` lookup
+                # and take the whole engine down with a KeyError.
+                #
+                # Diagnostic dump (once) so the root cause is identifiable in prod.
+                _n = getattr(self, "_reqindex_guard_hits", 0) + 1
+                self._reqindex_guard_hits = _n
+                if _n <= int(__import__("os").environ.get("SCHED_GUARD_DUMP_N", "5")):
+                    _sched_ids = list(num_scheduled_tokens)
+                    _out_ids = list(model_runner_output.req_id_to_index)
+                    _missing = [r for r in _sched_ids if r not in
+                                model_runner_output.req_id_to_index]
+                    print(
+                        "\n" + "=" * 72 +
+                        "\n[SCHED-REQINDEX GUARD] hit#%d req_id=%r scheduled but absent "
+                        "from model_runner_output" % (_n, req_id) +
+                        "\n" + "=" * 72 +
+                        "\n  request.status        = %r" % (request.status,) +
+                        "\n  is_finished()         = %r" % (request.is_finished(),) +
+                        "\n  num_computed_tokens   = %r" % (request.num_computed_tokens,) +
+                        "\n  num_output_placeholders = %r" % (
+                            getattr(request, "num_output_placeholders", None),) +
+                        "\n  num_preemptions       = %r" % (
+                            getattr(request, "num_preemptions", None),) +
+                        "\n  use_structured_output = %r" % (
+                            getattr(request, "use_structured_output", None),) +
+                        "\n  resumable             = %r" % (
+                            getattr(request, "resumable", None),) +
+                        "\n  in self.running       = %r" % (request in self.running,) +
+                        "\n  num_tokens_scheduled  = %r" % (num_tokens_scheduled,) +
+                        "\n  len(num_scheduled_tokens)=%d  len(req_id_to_index)=%d" % (
+                            len(_sched_ids), len(_out_ids)) +
+                        "\n  missing_req_ids       = %r" % (_missing,) +
+                        "\n  finished_req_ids(SO)  = %r" % (
+                            list(scheduler_output.finished_req_ids),) +
+                        "\n  preempted_req_ids(SO) = %r" % (
+                            list(scheduler_output.preempted_req_ids),) +
+                        "\n" + "=" * 72,
+                        flush=True,
+                    )
+                # Recover the request through the normal stopped-request machinery
+                # (frees KV blocks, drops it from self.requests and the running /
+                # waiting queues, and emits a terminal output to the client) so we
+                # neither crash nor leave a zombie holding KV.
+                if request.has_encoder_inputs:
+                    self._free_encoder_inputs(request)
+                _status_before_stop = request.status
+                request.status = RequestStatus.FINISHED_ABORTED
+                _finish_reason = request.get_finished_reason()
+                _kv_xfer = None
+                if self._handle_stopped_request(request):
+                    _kv_xfer = self._free_request(request)
+                if _status_before_stop == RequestStatus.RUNNING:
+                    stopped_running_reqs.add(request)
+                else:
+                    stopped_preempted_reqs.add(request)
+                outputs[request.client_index].append(
+                    EngineCoreOutput(
+                        request_id=req_id,
+                        new_token_ids=[],
+                        finish_reason=_finish_reason,
+                        new_logprobs=None,
+                        new_prompt_logprobs_tensors=None,
+                        pooling_output=None,
+                        stop_reason=request.stop_reason,
+                        events=request.take_events(),
+                        prefill_stats=request.take_prefill_stats(),
+                        kv_transfer_params=_kv_xfer,
+                        trace_headers=request.trace_headers,
+                        routed_experts=None,
+                        num_nans_in_logits=request.num_nans_in_logits,
+                    )
+                )
+                continue
+                # ===== end SCHED-REQINDEX guard (sched-fix) =====
+
             generated_token_ids = (
                 sampled_token_ids[req_index] if sampled_token_ids else []
             )
