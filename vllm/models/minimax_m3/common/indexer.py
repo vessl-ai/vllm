@@ -543,11 +543,26 @@ def select_indexer_impl_cls(
             indexer_kv_dtype,
         )
         return MiniMaxM3IndexerMSAImpl
-    if indexer_kv_dtype != "bf16":
+    # ===== IDX-FP8 STORAGE (idx-fp8) =====
+    # fp8 e4m3 index-K storage on the Triton path. Everything below the old
+    # gate already supports it: the side cache maps fp8 -> float8_e4m3fn, the
+    # KV-cache spec sizes pages off the cache dtype (pool x1.33), the fused
+    # insert op stores scale-free saturating e4m3 (same path B300 MSA prod
+    # uses), and the decode score kernel is documented fp8-capable. The score
+    # kernels dequantize K to the query dtype at load (see index_topk.py), and
+    # model.py keeps index-Q bf16 in-place in qkv -- score compute stays bf16.
+    if indexer_kv_dtype not in ("bf16", "fp8", "fp8_e4m3"):
         raise NotImplementedError(
             f"indexer_kv_dtype={indexer_kv_dtype!r} is not supported by the "
             "Triton indexer impl."
         )
+    if indexer_kv_dtype != "bf16":
+        logger.info_once(
+            "IDX-FP8: Triton indexer with fp8 (e4m3) index-K storage -- "
+            "index-Q kept bf16 in-place in qkv, K dequantized to bf16 at load "
+            "inside the score kernels (score compute stays bf16)."
+        )
+    # ===== end IDX-FP8 STORAGE (idx-fp8) =====
     logger.info_once(
         "MiniMax M3 indexer: selected Triton (no fmha_sm100) "
         "[topk_blocks=%d, indexer_kv_dtype=%s, sm100=%s]",

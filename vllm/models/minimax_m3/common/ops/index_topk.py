@@ -146,6 +146,9 @@ def _index_block_score_kernel(
             + off_k[None, :] * stride_ik_pos
             + off_d[:, None] * stride_ik_d,
         )
+        # IDX-FP8 STORAGE (idx-fp8): e4m3 cache -> dequant to the query dtype before the
+        # dot (score compute stays bf16). No-op when the cache is bf16.
+        k = k.to(q.dtype)
         qk = tl.dot(q, k)
         # apply causal mask as needed
         if q_start < i + BLOCK_SIZE_K:
@@ -373,6 +376,10 @@ def _decode_index_score_kernel(
             + off_k[:, None] * stride_ik_pos
             + off_d * stride_ik_d,
         )  # [N,D]
+        # IDX-FP8 STORAGE (idx-fp8): mixed q/k dtypes (bf16 query + e4m3 cache) need K
+        # cast to the query dtype before the dot; no-op when both already match
+        # (bf16/bf16 stock, or e4m3/e4m3 on the MSA fp8 path -- preserved).
+        k = k.to(q.dtype)
         # fp32 accumulation is required for the fp8 (e4m3) index cache: q/k are
         # loaded in their stored dtype (bf16 or e4m3) and the MMA accumulates in
         # fp32 so the per-block max score is exact for the fp8 indexer too.
@@ -743,6 +750,9 @@ def _c6_qblock_score_kernel(
             + off_k[None, :] * stride_ik_pos
             + off_d[:, None] * stride_ik_d,
         )
+        # IDX-FP8 STORAGE (idx-fp8): e4m3 cache -> dequant to the query dtype before the
+        # dot (score compute stays bf16). No-op when the cache is bf16.
+        k = k.to(q.dtype)
         qk = tl.dot(q, k)
         # ★Mask BOTH axes before the max:
         #  - causal (off_q >= pos), as stock does; and

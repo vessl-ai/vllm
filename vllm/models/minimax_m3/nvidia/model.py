@@ -588,12 +588,31 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         main_slot_mapping = fwd_slot_mapping[self.layer_name]
         index_slot_mapping = fwd_slot_mapping[self.indexer.index_cache.prefix]
         q = qkv.new_empty((num_tokens, self.q_size))
-        # index_q matches the index-K cache dtype (e4m3 for the fp8 score path);
-        # the fused kernel emits fp8 directly when this buffer is e4m3.
-        index_q = qkv.new_empty(
-            (num_tokens, self.index_q_size),
-            dtype=self.indexer.index_cache.dtype,
+        # ===== IDX-FP8 STORAGE (idx-fp8) =====
+        # Triton path + fp8 index cache: do NOT hand the fused kernel an
+        # index_q_out buffer. Its host checks force index_q_out and index_cache
+        # dtypes to agree when fp8 (so a bf16 buffer is rejected), but with
+        # index_q_out omitted the kernel stores the normed/roped index_q
+        # IN PLACE inside qkv as bf16 (its e4m3 store is only taken when
+        # index_q_out != nullptr) while still inserting index-K as e4m3.
+        # We slice the bf16 index_q back out of qkv after the op -- the query
+        # is never quantized, only stored K carries e4m3 rounding.
+        # (MSA/SM100 keeps the old branch: fmha needs the flat fp8 TMA buffer.)
+        _idx_fp8_bf16q = (
+            self.indexer.index_cache.dtype == torch.float8_e4m3fn
+            and type(self.indexer.impl).__name__ == "MiniMaxM3IndexerTritonImpl"
         )
+        if _idx_fp8_bf16q:
+            index_q = None
+        else:
+            # index_q matches the index-K cache dtype (e4m3 for the fp8 score
+            # path); the fused kernel emits fp8 directly when this buffer is
+            # e4m3.
+            index_q = qkv.new_empty(
+                (num_tokens, self.index_q_size),
+                dtype=self.indexer.index_cache.dtype,
+            )
+        # ===== end IDX-FP8 STORAGE (idx-fp8) =====
         ops.fused_minimax_m3_qknorm_rope_kv_insert(
             qkv,
             self.q_norm.weight,
@@ -616,6 +635,13 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             index_q,
             self.kv_cache_dtype,
         )
+        if _idx_fp8_bf16q:
+            # IDX-FP8 STORAGE (idx-fp8): recover the bf16 index_q the fused kernel left
+            # in place inside qkv. Strided view is sufficient: the Triton
+            # indexer wrappers pass explicit idx_q strides, and .view() only
+            # splits the (contiguous) last dim downstream.
+            _iq_off = self.q_size + 2 * self.kv_size
+            index_q = qkv[:, _iq_off : _iq_off + self.index_q_size]
 
         output = torch.empty_like(q)
         attn_output = self._run_attention(q, index_q, output)
