@@ -24,6 +24,27 @@ from vllm.triton_utils import tl, triton
 # One sparse block == one KV page.
 SPARSE_BLOCK_SIZE = 128
 
+# ===== C6 QBLOCK-TOPK contract (VLLM_M3_QBLOCK_TOPK) =====
+import os as _c6_os
+
+_C6_QBLOCK_SIZE_Q = int(_c6_os.environ.get("VLLM_M3_QBLOCK_SIZE_Q", "8"))
+
+
+def _c6_qblock_enabled() -> bool:
+    return _c6_os.environ.get("VLLM_M3_QBLOCK_TOPK", "0") == "1"
+
+
+def _c6_cu_seqblocks(cu_seqlens_q: torch.Tensor, block_q: int) -> torch.Tensor:
+    """Per-request q-block prefix sums (GPU-only; no D->H sync)."""
+    qlens = cu_seqlens_q[1:] - cu_seqlens_q[:-1]
+    nblk = (qlens + block_q - 1) // block_q
+    cu = torch.zeros_like(cu_seqlens_q)
+    torch.cumsum(nblk, dim=0, out=cu[1:])
+    return cu
+
+
+# ===== end C6 QBLOCK-TOPK contract (VLLM_M3_QBLOCK_TOPK) =====
+
 _FP8_DTYPES = (
     torch.float8_e4m3fn,
     torch.float8_e4m3fnuz,
@@ -429,13 +450,36 @@ def minimax_m3_sparse_attn(
     sm_scale: float,
     output: torch.Tensor,  # [total_q, num_heads, head_dim]
 ) -> None:
-    """GQA block-sparse attention over the selected blocks. block_size_q == 1."""
+    """GQA block-sparse attention over the selected blocks.
+
+    block_size_q == 1 (stock) or == QBLOCK_SIZE_Q (C6 QBLOCK-TOPK contract (VLLM_M3_QBLOCK_TOPK)): with the
+    q-block top-k contract each q-block shares one top-k row, so the kernel packs
+    BLOCK_SIZE_Q queries x gqa_group_size heads into a single M=64 wgmma tile
+    instead of M=gqa (M=16 on TP4). The kernel already indexes the top-k by
+    cu_seqblocks_q -- only the wrapper's block_size_q was pinned to 1.
+    """
     total_q, num_heads, head_dim = q.shape
     batch = cu_seqlens_q.shape[0] - 1
     topk = topk_idx.shape[-1]
     gqa_group_size = num_heads // num_kv_heads
     use_fp8 = kv_cache.dtype in _FP8_DTYPES
-    grid = (max_query_len, num_kv_heads, batch)
+    if _c6_qblock_enabled():
+        block_q = _C6_QBLOCK_SIZE_Q
+        # M-pack gate: BLOCK_SIZE_Q * gqa_group_size must be a single wgmma tile.
+        # TP8: 8*8=64. TP4: 4*16=64. Anything else -> fall back to stock (the
+        # top-k rows would still be q-block-major, so we must NOT silently run
+        # the stock block_size_q=1 kernel against a q-block top-k buffer).
+        assert block_q * gqa_group_size == 64, (
+            f"q-block M-pack requires block_q*gqa == 64 (got {block_q}*"
+            f"{gqa_group_size}); set VLLM_M3_QBLOCK_SIZE_Q to 64//gqa"
+        )
+        cu_seqblocks_q = _c6_cu_seqblocks(cu_seqlens_q, block_q)
+        max_qblk = (max_query_len + block_q - 1) // block_q
+    else:
+        block_q = 1
+        cu_seqblocks_q = cu_seqlens_q  # == cu_seqlens_q when block_size_q == 1
+        max_qblk = max_query_len
+    grid = (max_qblk, num_kv_heads, batch)
     _gqa_sparse_fwd_kernel[grid](
         q,
         kv_cache,
@@ -443,7 +487,7 @@ def minimax_m3_sparse_attn(
         output,
         block_table,
         cu_seqlens_q,
-        cu_seqlens_q,  # cu_seqblocks_q == cu_seqlens_q when block_size_q == 1
+        cu_seqblocks_q,
         seq_lens,
         prefix_lens,
         num_kv_heads,
@@ -467,7 +511,7 @@ def minimax_m3_sparse_attn(
         output.stride(1),
         output.stride(2),
         block_table.stride(0),
-        BLOCK_SIZE_Q=1,
+        BLOCK_SIZE_Q=block_q,  # C6 QBLOCK-TOPK contract (VLLM_M3_QBLOCK_TOPK)
         BLOCK_SIZE_K=SPARSE_BLOCK_SIZE,
         USE_FP8=use_fp8,
     )

@@ -36,7 +36,11 @@ if current_platform.is_rocm():
         minimax_m3_index_topk,
     )
 else:
-    from vllm.models.minimax_m3.common.ops.index_topk import (
+    from vllm.models.minimax_m3.common.ops.index_topk import (  # C6 QBLOCK-TOPK contract (VLLM_M3_QBLOCK_TOPK)
+        QBLOCK_SIZE_Q,
+        c6_cu_seqblocks,
+        c6_qblock_enabled,
+        c6_qblock_index_score,
         minimax_m3_index_decode,
         minimax_m3_index_score,
         minimax_m3_index_topk,
@@ -446,27 +450,58 @@ class MiniMaxM3IndexerTritonImpl(MiniMaxM3IndexerImpl):
         if index_md.num_prefills > 0:
             p = index_md.prefill
             assert p is not None
-            score = minimax_m3_index_score(
-                iq[nd:],
-                kv,
-                p.block_table,
-                p.cu_seqlens_q,
-                p.seq_lens,
-                p.context_lens,
-                p.max_query_len,
-                p.max_seq_len,
-                self.num_kv_heads,
-            )
-            prefill_topk = minimax_m3_index_topk(
-                score,
-                p.cu_seqlens_q,
-                p.context_lens,
-                p.max_query_len,
-                self.topk_blocks,
-                self.init_blocks,
-                self.local_blocks,
-                out=buf[:, nd:, :] if buf is not None else None,
-            )
+            # C6 QBLOCK-TOPK contract (VLLM_M3_QBLOCK_TOPK): under the q-block contract the score has one
+            # row per q-block, so the top-k is indexed by cu_seqblocks_q -- which
+            # is handed to it in the cu_seqlens_q slot. The prefill slice
+            # buf[:, nd:, :] is unchanged: q-block rows <= token rows, so
+            # [nd, nd+total_qblk) fits inside the old [nd, nd+total_q).
+            if c6_qblock_enabled():
+                cu_seqblocks_q = c6_cu_seqblocks(p.cu_seqlens_q, QBLOCK_SIZE_Q)
+                score = c6_qblock_index_score(
+                    iq[nd:],
+                    kv,
+                    p.block_table,
+                    p.cu_seqlens_q,
+                    cu_seqblocks_q,
+                    p.seq_lens,
+                    p.context_lens,
+                    p.max_query_len,
+                    p.max_seq_len,
+                    self.num_kv_heads,
+                )
+                prefill_topk = minimax_m3_index_topk(
+                    score,
+                    cu_seqblocks_q,
+                    p.context_lens,
+                    (p.max_query_len + QBLOCK_SIZE_Q - 1) // QBLOCK_SIZE_Q,
+                    self.topk_blocks,
+                    self.init_blocks,
+                    self.local_blocks,
+                    out=buf[:, nd:, :] if buf is not None else None,
+                    c6_tok_step=QBLOCK_SIZE_Q,
+                )
+            else:
+                score = minimax_m3_index_score(
+                    iq[nd:],
+                    kv,
+                    p.block_table,
+                    p.cu_seqlens_q,
+                    p.seq_lens,
+                    p.context_lens,
+                    p.max_query_len,
+                    p.max_seq_len,
+                    self.num_kv_heads,
+                )
+                prefill_topk = minimax_m3_index_topk(
+                    score,
+                    p.cu_seqlens_q,
+                    p.context_lens,
+                    p.max_query_len,
+                    self.topk_blocks,
+                    self.init_blocks,
+                    self.local_blocks,
+                    out=buf[:, nd:, :] if buf is not None else None,
+                )
         return decode_topk, prefill_topk
 
 

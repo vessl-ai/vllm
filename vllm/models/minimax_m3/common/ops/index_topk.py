@@ -641,6 +641,397 @@ def _topk_index_merge_kernel(
     )
 
 
+# ===== C6 QBLOCK-TOPK contract (VLLM_M3_QBLOCK_TOPK) =====
+# q-block contract: score only the representative q row of each 8-token q-block
+# (SGLang's sample_interval=8 contract), then top-k per q-block. Enabled by
+# VLLM_M3_QBLOCK_TOPK=1; otherwise every function below is bypassed and the
+# stock (block_size_q == 1) path runs unchanged.
+import os as _c6_os
+
+QBLOCK_SIZE_Q = int(_c6_os.environ.get("VLLM_M3_QBLOCK_SIZE_Q", "8"))
+
+
+def c6_qblock_enabled() -> bool:
+    return _c6_os.environ.get("VLLM_M3_QBLOCK_TOPK", "0") == "1"
+
+
+def c6_cu_seqblocks(cu_seqlens_q: torch.Tensor, block_q: int) -> torch.Tensor:
+    """Per-request q-block prefix sums: cu_seqblocks[i+1]-cu_seqblocks[i] =
+    ceil(q_len_i / block_q). GPU-only (no D->H sync)."""
+    qlens = cu_seqlens_q[1:] - cu_seqlens_q[:-1]
+    nblk = (qlens + block_q - 1) // block_q
+    cu = torch.zeros_like(cu_seqlens_q)
+    torch.cumsum(nblk, dim=0, out=cu[1:])
+    return cu
+
+
+@triton.jit(do_not_specialize_on_alignment=["seq_lens", "prefix_lens"])
+def _c6_qblock_score_kernel(
+    q_ptr,
+    ik_cache_ptr,
+    score_ptr,  # COMPACT: [num_idx_heads, total_qblk, max_block]
+    block_table_ptr,
+    cu_seqlens,
+    cu_seqblocks_q,
+    seq_lens,
+    prefix_lens,
+    num_idx_heads,
+    head_dim: tl.constexpr,
+    stride_q_n,
+    stride_q_h,
+    stride_q_d,
+    stride_ik_blk,
+    stride_ik_pos,
+    stride_ik_d,
+    stride_s_h,
+    stride_s_n,
+    stride_s_k,
+    stride_bt_b,
+    BLOCK_SIZE_Q: tl.constexpr,  # rows (=q-blocks) per program
+    BLOCK_SIZE_K: tl.constexpr,
+    QSTRIDE: tl.constexpr,  # block_size_q (8)
+):
+    """Score the representative q of each q-block. Row r of the compact score
+    corresponds to q token r*QSTRIDE of the request (SGLang qstride contract)."""
+    pid_q = tl.program_id(0)
+    pid_bh = tl.program_id(1)
+    pid_b = pid_bh // num_idx_heads
+    pid_h = pid_bh % num_idx_heads
+
+    seq_start = tl.load(cu_seqlens + pid_b)
+    q_len = tl.load(cu_seqlens + pid_b + 1) - seq_start
+    seq_len = tl.load(seq_lens + pid_b)
+    prefix_len = tl.load(prefix_lens + pid_b)
+    blk_start = tl.load(cu_seqblocks_q + pid_b)
+    n_repr = (q_len + QSTRIDE - 1) // QSTRIDE
+    if BLOCK_SIZE_Q * pid_q >= n_repr:
+        return
+
+    off_r = tl.arange(0, BLOCK_SIZE_Q) + pid_q * BLOCK_SIZE_Q
+    r_mask = off_r < n_repr
+    off_qtok = off_r * QSTRIDE  # representative q token of each q-block
+
+    off_d = tl.arange(0, head_dim)
+    off_k = tl.arange(0, BLOCK_SIZE_K)
+    q = tl.load(
+        q_ptr
+        + seq_start * stride_q_n
+        + pid_h * stride_q_h
+        + off_qtok[:, None] * stride_q_n
+        + off_d[None, :] * stride_q_d,
+        mask=r_mask[:, None],
+        other=0.0,
+    )
+    off_q = off_qtok + prefix_len
+    bt_row = block_table_ptr + pid_b * stride_bt_b
+    # ★Causal window = the LAST REPRESENTATIVE q of this tile, +1 -- not the tile's
+    # nominal token span. The tile holds BLOCK_SIZE_Q q-block rows, whose last
+    # representative sits at token (pid_q*BLOCK_SIZE_Q + BLOCK_SIZE_Q - 1)*QSTRIDE,
+    # i.e. QSTRIDE-1 tokens BEFORE the naive (rows*QSTRIDE) span. Using the naive
+    # span over-scans by up to QSTRIDE-1 tokens, which can pull in one extra K
+    # block past seq_len whose index-K slots were never written -> garbage/NaN in
+    # k -> dot -> NaN score. Clamp to seq_len as well (last chunk).
+    last_repr_tok = (pid_q * BLOCK_SIZE_Q + BLOCK_SIZE_Q - 1) * QSTRIDE
+    hi = tl.minimum(seq_len, prefix_len + last_repr_tok + 1)
+    for i in tl.range(0, hi, BLOCK_SIZE_K):
+        blk = i // BLOCK_SIZE_K
+        page = tl.load(bt_row + blk).to(tl.int64)
+        pos = i + off_k
+        k = tl.load(
+            ik_cache_ptr
+            + page * stride_ik_blk
+            + off_k[None, :] * stride_ik_pos
+            + off_d[:, None] * stride_ik_d,
+        )
+        qk = tl.dot(q, k)
+        # ★Mask BOTH axes before the max:
+        #  - causal (off_q >= pos), as stock does; and
+        #  - pos < seq_len. Stock can skip the seq_len mask because its `hi` never
+        #    exceeds the last q's own position (<= seq_len), so every K position it
+        #    touches is written. Our q-block tiles share one loop across rows whose
+        #    causal limits differ, so the tail rows of a tile can see K positions
+        #    beyond THEIR limit; without the pos<seq_len guard an unwritten slot's
+        #    garbage (NaN) survives `where` on any column the row deems causal-past
+        #    and poisons tl.max -> a NaN score in the CAUSAL-VALID region (exactly
+        #    the guard's first_valid_nan at long prefixes).
+        valid = (off_q[:, None] >= pos[None, :]) & (pos[None, :] < seq_len)
+        # ★NEG = -1e30, NOT -inf. Two reasons, both load-bearing:
+        #  (1) Neutralise any NaN that reached qk (a NaN survives `where` on a
+        #      causal-valid column and then poisons tl.max -> NaN score).
+        #  (2) ★Keep the score tensor ALL-FINITE. -1e30 is the top-k kernel's own
+        #      sentinel (it fills out-of-range loads with -1e30 and maps NaN to
+        #      -1e30), so ranking is identical -- but a non-finite score sends the
+        #      crash-guard down its BENIGN diagnostic path, which runs nonzero() +
+        #      searchsorted() + several .item() calls AND a print on EVERY call.
+        #      That is a burst of D->H syncs per sparse layer: measured 12,540
+        #      BENIGN hits vs stock's 4, costing ~2.2x decode tok/s (117 -> 53) and
+        #      erasing the prefill win. The guard is a debug instrument; a kernel
+        #      that legitimately emits -inf padding drags it into the hot path.
+        NEG = -1e30
+        qk = tl.where(qk != qk, NEG, qk)
+        qk = tl.where(valid, qk, NEG)
+        score = tl.max(qk, axis=1)
+        s_ptrs = (
+            score_ptr
+            + pid_h * stride_s_h
+            + (blk_start + off_r) * stride_s_n
+            + blk * stride_s_k
+        )
+        tl.store(s_ptrs, score, mask=r_mask)
+
+
+@triton.heuristics({"BLOCK_SIZE_T": lambda a: triton.next_power_of_2(a["topk"])})
+@triton.autotune(
+    configs=[
+        triton.Config({"BLOCK_SIZE_K": bk}, num_warps=nw, num_stages=2)
+        for bk, nw in [
+            (2048, 8), (1024, 8), (512, 8), (256, 8), (256, 4), (128, 4), (64, 2)
+        ]
+    ],
+    key=["BLOCK_SIZE_T"],
+)
+@triton.jit(do_not_specialize_on_alignment=["prefix_lens"])
+def _c6_qblock_topk_kernel(
+    s_ptr,  # COMPACT score [H, total_qblk, max_block]
+    ti_ptr,  # [H, >=total_qblk, topk]
+    ROW_STEP: tl.constexpr,  # score row step (1: score is compact)
+    TOK_STEP: tl.constexpr,  # token step (block_size_q: causal window)
+    block_size: tl.constexpr,
+    cu_seqblocks_q,
+    prefix_lens,
+    topk,
+    init_blocks: tl.constexpr,
+    local_blocks: tl.constexpr,
+    stride_s_h,
+    stride_s_n,
+    stride_s_k,
+    stride_ti_h,
+    stride_ti_n,
+    stride_ti_t,
+    BLOCK_SIZE_K: tl.constexpr,
+    BLOCK_SIZE_T: tl.constexpr,
+    MASK_INIT: tl.constexpr,
+    MASK_LOCAL: tl.constexpr,
+):
+    """Top-k per q-block. ★ROW_STEP/TOK_STEP must be separate: the stock kernel
+    reuses sample_interval for BOTH the score row address AND the causal
+    valid_blocks. Our score is compact (one row per q-block) so the row step is
+    1, while the causal window still advances by block_size_q tokens. Fusing
+    them (stock behaviour) mismatches 63060/65536 rows."""
+    tl.static_assert(BLOCK_SIZE_K > BLOCK_SIZE_T)
+    pid_q = tl.program_id(0)
+    pid_b = tl.program_id(1)
+    pid_h = tl.program_id(2)
+    block_start = tl.load(cu_seqblocks_q + pid_b)
+    block_num = tl.load(cu_seqblocks_q + pid_b + 1) - block_start
+    prefix_len = tl.load(prefix_lens + pid_b)
+    if pid_q >= block_num:
+        return
+    off_k = tl.arange(0, BLOCK_SIZE_K)
+    off_t = tl.arange(0, BLOCK_SIZE_T)
+    s_ptrs = (
+        s_ptr
+        + (block_start + pid_q * ROW_STEP) * stride_s_n
+        + pid_h * stride_s_h
+        + off_k * stride_s_k
+    )
+    topk_score = tl.full((BLOCK_SIZE_K,), -1e30, dtype=tl.float32)
+    topk_idx = tl.full((BLOCK_SIZE_K,), 0, dtype=tl.int32)
+    left_half_mask = tl.arange(0, BLOCK_SIZE_K) < BLOCK_SIZE_K // 2
+    # Causal window of the q-block's LAST-scored (=representative) token.
+    valid_blocks = (prefix_len + pid_q * TOK_STEP + block_size) // block_size
+    for i in tl.range(0, valid_blocks, BLOCK_SIZE_K):
+        causal_mask = i + off_k < valid_blocks
+        local_mask = i + off_k >= max(0, valid_blocks - local_blocks)
+        init_mask = i + off_k < init_blocks
+        score = tl.load(s_ptrs, mask=causal_mask, other=-1e30).to(tl.float32)
+        score = tl.where(score != score, -1e30, score)
+        s_ptrs = s_ptrs + stride_s_k * BLOCK_SIZE_K
+        if MASK_INIT:
+            score = tl.where(causal_mask & init_mask, score - 1e29, score)
+        else:
+            score = tl.where(causal_mask & init_mask, 1e30, score)
+        if MASK_LOCAL:
+            score = tl.where(causal_mask & local_mask, score - 1e28, score)
+        else:
+            score = tl.where(causal_mask & local_mask, 1e29, score)
+        topk_score, last_topk_score = score, topk_score
+        topk_idx, last_topk_idx = (tl.where(causal_mask, i + off_k + 1, 0), topk_idx)
+        n_dims: tl.constexpr = tl.standard._log2(BLOCK_SIZE_K)
+        for j in tl.static_range(1, n_dims):
+            topk_score, topk_idx = _bitonic_merge(
+                topk_score, topk_idx.to(tl.int32), j, 2, n_dims
+            )
+        if i != 0:
+            topk_score, topk_idx = _bitonic_merge(
+                topk_score, topk_idx.to(tl.int32), n_dims, False, n_dims
+            )
+            topk_score_new = last_topk_score * left_half_mask + topk_score * (
+                1 - left_half_mask
+            )
+            topk_idx_new = last_topk_idx * left_half_mask + topk_idx * (
+                1 - left_half_mask
+            )
+            topk_score, topk_idx = _bitonic_merge(
+                topk_score_new, topk_idx_new.to(tl.int32), n_dims, True, n_dims
+            )
+        else:
+            topk_score, topk_idx = _bitonic_merge(
+                topk_score, topk_idx.to(tl.int32), n_dims, True, n_dims
+            )
+    topk_mask = tl.arange(0, BLOCK_SIZE_K // BLOCK_SIZE_T) == 0
+    topk_idx = tl.sum(
+        topk_mask[:, None]
+        * tl.reshape(topk_idx - 1, [BLOCK_SIZE_K // BLOCK_SIZE_T, BLOCK_SIZE_T]),
+        axis=0,
+    )
+    ti_ptrs = (
+        ti_ptr
+        + (block_start + pid_q) * stride_ti_n
+        + pid_h * stride_ti_h
+        + off_t * stride_ti_t
+    )
+    store_mask = off_t < topk
+    valid_mask = off_t < valid_blocks
+    topk_idx = tl.where(store_mask & valid_mask, topk_idx, -1)
+    tl.store(ti_ptrs, topk_idx.to(ti_ptrs.dtype.element_ty), mask=store_mask)
+
+
+@torch.no_grad()
+def c6_qblock_index_score(
+    idx_q,
+    index_kv_cache,
+    block_table,
+    cu_seqlens_q,
+    cu_seqblocks_q,
+    seq_lens,
+    prefix_lens,
+    max_query_len,
+    max_seq_len,
+    num_kv_heads,
+):
+    """COMPACT score [num_idx_heads, total_qblk, max_block] (q-block rows).
+
+    ★Row r of request b is the representative q token r*QSTRIDE. The caller
+    (indexer.py) owns cu_seqblocks_q and threads the SAME tensor into the top-k
+    as its cu_seqlens_q -- so the crash-guard's invariants
+    (cu[-1] == score.shape[1], row->batch mapping) hold natively on the q-block
+    contract instead of fighting it."""
+    _, num_idx_heads, head_dim = idx_q.shape
+    assert num_idx_heads == num_kv_heads
+    batch = cu_seqlens_q.shape[0] - 1
+    bq = QBLOCK_SIZE_Q
+    # ★Row count = a HOST-side upper bound, never int(cu_seqblocks_q[-1]): that
+    # would be a D->H sync on every sparse layer (57x/forward) -- exactly the
+    # wrapper host-tax that cost 9% in the SGLang CuTe port. Σceil(q_len_i/bq)
+    # <= ceil(total_q/bq) + batch, and total_q/batch are already host ints. The
+    # few padded rows are never written nor read (both kernels bound by
+    # cu_seqblocks_q).
+    total_q = idx_q.shape[0]
+    total_qblk_ub = (total_q + bq - 1) // bq + batch
+    max_block = triton.cdiv(max_seq_len, SPARSE_BLOCK_SIZE)
+    score_block_stride = round_up(max_block, 16)
+    # ★torch.ZEROS, not empty: the row count is a host-side UPPER bound, so up to
+    # `batch` tail rows are never written by the score kernel. torch.empty would
+    # leave them uninitialized -- and the top-k guard scans the WHOLE tensor for
+    # NaN, maps a tail row to a batch, and calls any NaN at column
+    # < (prefix_len + row + 128)//128 a "CAUSAL-VALID NaN" violation. That window
+    # is 1 column at prefix 0 (garbage almost never lands there -> short prompts
+    # pass) but ~130 columns at prefix 16.5k -> uninitialized garbage reliably
+    # trips the guard on long prefixes. The scores themselves were always correct;
+    # only the padding was dirty. Zeroing is a small memset, sync-free, and the
+    # padding rows are still never read (both kernels are bound by cu_seqblocks_q).
+    score = torch.full(
+        (num_idx_heads, total_qblk_ub, score_block_stride),
+        -1e30,  # same sentinel the kernels use; finite (keeps the guard on its
+                # cheap CLEAN path) and ranks last if ever read.
+        dtype=torch.float32,
+        device=idx_q.device,
+    )
+    BLOCK_SIZE_Q = 64  # q-block ROWS per program
+    max_repr = (max_query_len + bq - 1) // bq
+    grid = (triton.cdiv(max_repr, BLOCK_SIZE_Q), batch * num_idx_heads)
+    _c6_qblock_score_kernel[grid](
+        idx_q,
+        index_kv_cache,
+        score,
+        block_table,
+        cu_seqlens_q,
+        cu_seqblocks_q,
+        seq_lens,
+        prefix_lens,
+        num_idx_heads,
+        head_dim,
+        idx_q.stride(0),
+        idx_q.stride(1),
+        idx_q.stride(2),
+        index_kv_cache.stride(0),
+        index_kv_cache.stride(1),
+        index_kv_cache.stride(2),
+        score.stride(0),
+        score.stride(1),
+        score.stride(2),
+        block_table.stride(0),
+        BLOCK_SIZE_Q=BLOCK_SIZE_Q,
+        BLOCK_SIZE_K=SPARSE_BLOCK_SIZE,
+        QSTRIDE=bq,
+    )
+    score._c6_cu_seqblocks_q = cu_seqblocks_q  # side-channel to the top-k
+    return score
+
+
+@torch.no_grad()
+def c6_qblock_index_topk(
+    score,
+    cu_seqblocks_q,
+    prefix_lens,
+    max_qblk,  # already ceil(max_query_len / bq)
+    topk,
+    init_blocks,
+    local_blocks,
+    tok_step,
+    out=None,
+):
+    """Top-k per q-block, written into out[:, :total_qblk_ub, :] (a view of the
+    shared head-major buffer's prefill region)."""
+    num_idx_heads = score.shape[0]
+    batch = cu_seqblocks_q.shape[0] - 1
+    total_qblk_ub = score.shape[1]
+    if out is not None:
+        topk_idx = out[:, :total_qblk_ub, :]
+    else:
+        topk_idx = torch.empty(
+            (num_idx_heads, total_qblk_ub, topk),
+            dtype=torch.int32,
+            device=score.device,
+        )
+    grid = (max_qblk, batch, num_idx_heads)
+    _c6_qblock_topk_kernel[grid](
+        score,
+        topk_idx,
+        1,  # ROW_STEP: compact score
+        tok_step,  # TOK_STEP: causal advances by block_size_q tokens
+        SPARSE_BLOCK_SIZE,
+        cu_seqblocks_q,
+        prefix_lens,
+        topk,
+        init_blocks,
+        local_blocks,
+        score.stride(0),
+        score.stride(1),
+        score.stride(2),
+        topk_idx.stride(0),
+        topk_idx.stride(1),
+        topk_idx.stride(2),
+        MASK_INIT=False,
+        MASK_LOCAL=False,
+    )
+    return topk_idx
+
+
+# ===== end C6 QBLOCK-TOPK contract (VLLM_M3_QBLOCK_TOPK) =====
+
+
 # ---------------------------------------------------------------------------
 # Python wrappers
 # ---------------------------------------------------------------------------
@@ -713,6 +1104,7 @@ def minimax_m3_index_topk(
     init_blocks: int,
     local_blocks: int,
     out: torch.Tensor | None = None,
+    c6_tok_step: int = 1,  # C6 QBLOCK-TOPK contract (VLLM_M3_QBLOCK_TOPK)
 ) -> torch.Tensor:
     """Select index top-k from a precomputed score tensor.
 
@@ -720,6 +1112,25 @@ def minimax_m3_index_topk(
     result is written into ``out[:, :total_q, :]`` instead of a fresh tensor --
     used to keep the top-k output at a stable address for cudagraph capture.
     """
+    # C6 QBLOCK-TOPK contract (VLLM_M3_QBLOCK_TOPK): c6_tok_step > 1 means the caller passed cu_seqblocks_q
+    # in the cu_seqlens_q slot and a compact (one row per q-block) score. Row
+    # addressing is then step-1 while the causal window still advances by
+    # c6_tok_step tokens -> the ROW/TOK-split top-k kernel.
+    # This branch sits BELOW the crash-guard's input checks on purpose: they
+    # validate the q-block contract as-is (cu[-1] rows, row->batch mapping),
+    # since the caller kept score and cu consistent.
+    if c6_tok_step > 1:
+        return c6_qblock_index_topk(
+            score,
+            cu_seqlens_q,  # actually cu_seqblocks_q
+            prefix_lens,
+            max_query_len,
+            topk,
+            init_blocks,
+            local_blocks,
+            c6_tok_step,
+            out=out,
+        )
     num_idx_heads = score.shape[0]
     batch = cu_seqlens_q.shape[0] - 1
     total_q = score.shape[1]
