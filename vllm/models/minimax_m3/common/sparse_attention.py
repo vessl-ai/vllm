@@ -550,21 +550,63 @@ class MiniMaxM3SparseCuTeImpl(MiniMaxM3SparseImpl):
             kv_cache.view(self.kv_cache_fp8_dtype) if self.use_fp8_kv else kv_cache
         )
 
-        # Decode [:nd]: stock Triton split-K (CuTe is prefill-only).
+        # Decode [:nd]: CuTe M64 reuse (C6 decode-cute main (VLLM_M3_DEC_CUTE) — prefill M64 reuse).
+        # env VLLM_M3_DEC_CUTE=1 gates the CuTe decode path; adapter returns None
+        # to fall through to stock Triton split-K (1순위 behaviour). The triton
+        # call below is ALWAYS the assigner of out[:nd] on the fallback path.
         if main_md.num_decodes > 0:
             d = main_md.decode
             assert d is not None
-            minimax_m3_sparse_attn_decode(
-                q[:nd],
-                kv_cache,
-                topk[:, :nd, :],
-                d.block_table,
-                d.seq_lens,
-                self.num_kv_heads,
-                self.scale,
-                out[:nd],
-                d.decode_query_len,
-            )
+            _dec_cute_used = False
+            import os as _dec_os
+            if (
+                _dec_os.environ.get("VLLM_M3_DEC_CUTE", "0") == "1"
+                and self.use_fp8_kv
+                and self.head_size == 128
+                and not type(self)._disabled
+            ):
+                try:
+                    from vllm.models.minimax_m3.common.ops.cute_decode_main import (
+                        try_forward_decode as _dec_cute,
+                    )
+                    _o = _dec_cute(
+                        q[:nd],
+                        kv_cache,
+                        topk[:, :nd, :],
+                        d.block_table,
+                        d.seq_lens,
+                        self.num_kv_heads,
+                        self.scale,
+                        d.decode_query_len,
+                    )
+                    if _o is not None:
+                        out[:nd].copy_(_o)
+                        _dec_cute_used = True
+                        logger.info_once(
+                            "[C6 decode-cute main (VLLM_M3_DEC_CUTE) — prefill M64 reuse] routed decode main through CuTe M64 "
+                            "(prefill reuse, q_len=%d, nd=%d) ['C6 decode-cute main (VLLM_M3_DEC_CUTE) — prefill M64 reuse']",
+                            d.decode_query_len, nd,
+                        )
+                except Exception as e:  # noqa: BLE001
+                    type(self)._disabled = True
+                    logger.error(
+                        "[dec-cute] disabled -- CuTe M64 decode failed (%s: %s); "
+                        "falling back to stock Triton decode for the rest of "
+                        "this process. Serving continues, the decode lever is OFF.",
+                        type(e).__name__, e, exc_info=True,
+                    )
+            if not _dec_cute_used:
+                minimax_m3_sparse_attn_decode(
+                    q[:nd],
+                    kv_cache,
+                    topk[:, :nd, :],
+                    d.block_table,
+                    d.seq_lens,
+                    self.num_kv_heads,
+                    self.scale,
+                    out[:nd],
+                    d.decode_query_len,
+                )
 
         # Prefill [nd:]: CuTe M64.
         if main_md.num_prefills > 0:
